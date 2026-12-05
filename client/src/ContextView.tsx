@@ -145,7 +145,13 @@ function dreamResultText(t: T, run: DreamRun): string {
   if (r === null) return ''
   if (typeof r.error === 'string') return r.error
   if (typeof r.checked === 'number') return t('ctx.dreamer.checked', { checked: r.checked, applied: Number(r.applied ?? 0) })
-  if (typeof r.considered === 'number') return t('ctx.dreamer.considered', { considered: r.considered, applied: Number(r.applied ?? 0) })
+  if (typeof r.considered === 'number') {
+    const text = t('ctx.dreamer.considered', { considered: r.considered, applied: Number(r.applied ?? 0) })
+    // A run with skipped batches still counts as ok; say so, with the first cause.
+    if (typeof r.failedBatches !== 'number' || r.failedBatches === 0) return text
+    const errors = Array.isArray(r.batchErrors) ? r.batchErrors : []
+    return `${text}; ${t('ctx.dreamer.batchesFailed', { failed: r.failedBatches, batches: Number(r.batches ?? 0) })}${errors.length > 0 ? `: ${String(errors[0])}` : ''}`
+  }
   if (r.task === 'verify' && Object.keys(r).length === 1) return t('ctx.dreamer.nothing')
   return JSON.stringify(r).slice(0, 160)
 }

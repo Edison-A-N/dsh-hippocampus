@@ -16,7 +16,7 @@ This plugin's dreamer-lite is the minimal version of that pattern.
 
 - A process-wide timer tick (15 minutes) drives maintenance.
 - Work is per-project; projects are processed independently.
-- Within one project, maintenance tasks are serialized by a lease (`memory:<project>`) — two tasks that rewrite memories must never run concurrently against a stale view of each other's merges.
+- Within one project, maintenance tasks are serialized by a lease (`memory:<project>`) — two tasks that rewrite memories must never run concurrently against a stale view of each other's merges. A timer renews the lease for as long as the task runs, because one curate run makes several model calls and can outlast both the lease and the tick interval; a tick that starts while the previous tick still runs does nothing. A model call that never ends therefore stalls the dreamer for the whole process; the bound is the LLM provider's stream idle timeout.
 
 ### REQ-2.2 Verification task (verify)
 
@@ -28,14 +28,15 @@ This plugin's dreamer-lite is the minimal version of that pattern.
 
 ### REQ-2.3 Curation task (curate)
 
-- One category per run, rotating across the five categories. Notes are out of scope.
+- A category goes to the model in batches (at most 40 memories / 12 000 characters each). Rows are ordered by nearest-neighbour bigram similarity before cutting, so likely duplicates land in the same batch; a survivor must come from the same batch. A batch cut off at the output cap is split in half once. Each batch re-reads its rows first and drops any a session or an earlier batch changed meanwhile. A failed batch is skipped; two failed batches in a row end the run, so a route that does not answer is not sent the remaining batches, and the rows not reached wait for the category's next turn. The run is a failure only when no batch succeeded. The cause of a failure is not classified: a provider refusal or content filter arrives as a plain stream error, like an outage. Each turn of a category starts at a different batch (the count of the category's earlier runs, modulo the batch count), so batches that always fail cannot keep the ones behind them from being curated. Rows are re-read before each batch, not during a model call: a session edit made while a call runs can still be overwritten by that call's result. Reason: a single request with a few hundred memories made a reasoning model spend its whole output cap thinking and return no text.
+- One category per run, rotating across the five categories. The next category follows the one the last run handled, whatever its outcome (read from the run records, which name the category, so a restart does not reset the rotation). A failed run does not retry its category: that would hold the rotation for as long as the category keeps failing. Notes are out of scope.
 - Actions: merge near-duplicates, rewrite dated narrative into present-tense facts, move pending items to notes (`op: note`), archive superseded entries.
 - Host safety gates (magic-context `curate-memory-safety`): an archive must name an active same-category survivor that the run does not also archive; a rewrite that removes more than half the text must name one too; a demotion to note is a soft archive and is refused for importance ≥ 80 or text without an open-item marker (a date alone does not qualify: correction-learned rules carry dates); a survivor may not itself be archived or demoted in the same run. Refusals are counted in the run record.
 - NOOP is the default outcome — most memories need nothing (the mem0 lesson: a no-op decision is the memory store's defense against bloat).
 
 ### REQ-2.4 Failure model
 
-- A failing task is hot-retried on subsequent ticks up to 3 times, then waits for its next scheduled slot.
+- A failing task gets up to 3 attempts per daily slot (the first plus hot retries on subsequent ticks), then waits for the next slot, counted from the slot's first failed attempt. Each new slot starts with a fresh retry budget, so while the process runs, a task that keeps failing costs at most 3 failed attempts per slot (a failed curate attempt stops after two failed batches in a row; a batch costs at most 3 model calls, the whole batch and its two halves when the cap cuts all of them off, so an attempt costs at most 6 calls). A run that succeeds on some batches is not a failed attempt; it too stops after two failed batches in a row, at most 6 calls after its last success. An aborted run (shutdown, cancel) does not use up its category's turn. Schedule state lives in memory: a restart makes every task due at once with a fresh budget, and a manual run that fails after a slot is used up opens a new slot.
 - `last_run_at` stamps only successful runs.
 - LLM manifest parsing is fail-closed: an unparseable reply is a failure, never a partial application.
 

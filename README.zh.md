@@ -55,7 +55,7 @@ dsh plugin --profile web add github:Edison-A-N/dsh-hippocampus
 15 分钟 tick，按项目跑两个任务，`memory:<project>` 租约串行：
 
 - **verify**：只核对代码事实类记忆（不含 PROJECT_RULES 和笔记），证据只取它点名的、被 git 跟踪的项目文件：文件内容（大文件取记忆标识符附近的行，标为不完整），核对过的记忆再附上从上次核对的 commit 到现在的 git diff。只读项目仓库里被 git 跟踪、真实路径也在仓库内的文件；home 下的文件、超过 512 KB 的文件、二进制文件、像密钥的路径都不会发出本机。结论只作参考：verified / stale（判 archive 也只记成 stale）/ update（改写后的内容保持未核实，等下一轮核对）/ skip（原来的“已核实”失效，回到未核实），存在记录上（`verification_status`、`verified_at` 为上次核对时间、`verified_commit`）。核对过的记忆只在文件有改动、diff 算不出来或超过 30 天时重查。每轮最多 12 条、证据 40000 字符。
-- **curate**：单分类轮转整理：合并重复、把带日期的叙述改写成现在时的事实、把带日期或未完成的条目移成笔记（importance ≥ 80 或没有“待办、backlog、进行中”这类未完成标记的拒绝，只有日期不算）。归档必须指明一条同类别、仍有效的承接记忆，删掉一半以上内容的改写也要指明，否则宿主拒绝。
+- **curate**：单分类轮转整理：合并重复、把带日期的叙述改写成现在时的事实、把带日期或未完成的条目移成笔记（importance ≥ 80 或没有“待办、backlog、进行中”这类未完成标记的拒绝，只有日期不算）。归档必须指明一条同类别、仍有效的承接记忆，删掉一半以上内容的改写也要指明，否则宿主拒绝。一个类别分批发给模型，每批最多 40 条、12000 字符，相似的记忆分在同一批，重复项才能在一次请求里合并；某一批输出被截断就对半拆开重试一次；失败的批跳过，连续两批失败就结束本次运行，面板会显示几批失败和原因。不论成败，每次运行后都轮到下一个类别，同一类别每次轮到时从不同的批开始。
 
 LLM 调用走 `ctx.llm.stream`（provider/model 经环境变量配置），结果只写插件自己的 SQLite，永不触碰活动会话的 surface。
 
@@ -97,7 +97,7 @@ LLM 调用走 `ctx.llm.stream`（provider/model 经环境变量配置），结�
 | `HIPPOCAMPUS_EMBEDDING_BASE_URL` | OpenAI 兼容 embeddings 端点 base URL | `https://api.openai.com/v1` |
 | `HIPPOCAMPUS_EMBEDDING_MODEL` | embedding 模型 id | `text-embedding-3-small` |
 | `HIPPOCAMPUS_DREAMER_PROVIDER` / `_MODEL` | 后台 verify/curate 使用的 LLM provider/model；两者都配置后 dreamer 才会注册（任一缺失则完全不注册，无 interval、无 LLM 调用） | 无 |
-| `HIPPOCAMPUS_DREAMER_MAX_TOKENS` | dreamer 单次调用 maxTokens | 4000 |
+| `HIPPOCAMPUS_DREAMER_MAX_TOKENS` | dreamer 单次调用 maxTokens（推理模型会先用掉一部分思考） | 16000 |
 | `HIPPOCAMPUS_COMPACTION` | 设为 `checkpoint` 切回单份总结引擎（ADR-7） | compartments |
 | `HIPPOCAMPUS_BACKGROUND_TRIGGER` | 执行阈值：可用上下文比例，也是强制换上待换分段的压力 | 0.65 |
 | `HIPPOCAMPUS_CACHE_TTL` | provider 缓存有效期；空闲超过它就换上待换分段（`30s`、`5m`、`1h`、`never`） | 5m |

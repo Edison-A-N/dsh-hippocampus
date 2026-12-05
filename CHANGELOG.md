@@ -17,6 +17,27 @@
 - The Web API works on DSH 0.2.3, where the login and Host/Origin checks
   moved into the web server's route admission (the routes answered 500
   there before). DSH 0.2.2 keeps the in-handler checks.
+- The dreamer's curate task rotates through the five categories. The
+  schedule update after every run reset the rotation, so curate only ever
+  handled PROJECT_RULES; the position now comes from the last run record
+  that names its category and survives restarts. A failed run moves on
+  too, so a category that keeps failing cannot hold the rotation.
+- curate sends a category in batches of similar memories (at most 40 rows
+  / 12 000 characters) instead of the whole category in one request. A few
+  hundred memories made a reasoning model use its whole output cap on
+  thinking and return no text, so curate failed on every run for large
+  pools. A batch cut off at the cap is split in half once; a failed batch
+  is skipped (the panel shows how many and why), two failures in a row end
+  the run, and each turn of a category starts at a different batch.
+- A dreamer run keeps its lease for as long as it runs, and an overlapping
+  tick does nothing, so a long curate run cannot start a second one on the
+  same memories.
+- The default `HIPPOCAMPUS_DREAMER_MAX_TOKENS` is 16000 (was 4000), and a
+  dreamer reply cut off at the token cap is reported as truncated instead
+  of "produced no text".
+- A dreamer task that keeps failing stops after 3 attempts per daily slot.
+  Before, once the last success was a day old, every 15-minute tick
+  retried it.
 
 ## 0.2.0
 

@@ -5,7 +5,8 @@ import { execFileSync } from 'node:child_process'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { MemoryStore } from '../lib/store.js'
-import { Dreamer, TICK_MS, contentFingerprint, anyPathExists, pathHints, resolveHint, fileExcerpt, trackedFiles, REVERIFY_AFTER_MS } from '../lib/dreamer.js'
+import { dreamerReplyText } from '../lib/index.js'
+import { Dreamer, TICK_MS, CURATE_BATCH_ROWS, curateBatches, contentFingerprint, anyPathExists, pathHints, resolveHint, fileExcerpt, trackedFiles, REVERIFY_AFTER_MS } from '../lib/dreamer.js'
 
 const gitIn = (dir, ...args) => execFileSync('git', ['-c', 'user.name=t', '-c', 'user.email=t@t', ...args], { cwd: dir, stdio: 'pipe' })
 
@@ -250,6 +251,73 @@ test('daily schedule: second immediate tick is a no-op after success', async () 
   assert.equal(calls, 1)
 })
 
+const seedEveryCategory = (store) => {
+  for (const category of ['PROJECT_RULES', 'ARCHITECTURE', 'CONSTRAINTS', 'CONFIG_VALUES', 'NAMING']) {
+    for (const n of [1, 2]) store.write({ projectId: 'p1', category, content: `${category} fact ${n}` })
+  }
+}
+
+test('curate rotation advances across daily ticks and manual runs', async (t) => {
+  let now = Date.UTC(2026, 0, 1)
+  t.mock.method(Date, 'now', () => now)
+  const categories = []
+  const { store, dreamer } = setup(async (_system, user) => {
+    categories.push(JSON.parse(user).category)
+    return '{"actions":[]}'
+  })
+  seedEveryCategory(store)
+  for (let day = 0; day < 5; day += 1) {
+    await dreamer.tick()
+    now += 24 * 60 * 60_000
+  }
+  assert.deepEqual(categories, ['PROJECT_RULES', 'ARCHITECTURE', 'CONSTRAINTS', 'CONFIG_VALUES', 'NAMING'])
+  await dreamer.runNow('p1', 'curate')
+  await dreamer.runNow('p1', 'curate')
+  assert.deepEqual(categories.slice(5), ['PROJECT_RULES', 'ARCHITECTURE'])
+  // a restart (a new Dreamer on the same store) continues the rotation
+  const restarted = new Dreamer({ store, complete: async (_system, user) => {
+    categories.push(JSON.parse(user).category)
+    return '{"actions":[]}'
+  } })
+  await restarted.tick()
+  assert.equal(categories.at(-1), 'CONSTRAINTS')
+})
+
+test('a task that keeps failing stops hot-retrying and waits a day', async (t) => {
+  let now = Date.UTC(2026, 0, 1)
+  t.mock.method(Date, 'now', () => now)
+  let calls = 0
+  let failing = false
+  const { store, dreamer } = setup(async () => {
+    calls += 1
+    if (failing) throw new Error('model returned nothing')
+    return '{"actions":[]}'
+  })
+  seedEveryCategory(store)
+  const ticksFor = async (hours) => {
+    for (let tick = 0; tick < hours * 4; tick += 1) {
+      await dreamer.tick()
+      now += TICK_MS
+    }
+  }
+  // never succeeded in this process
+  failing = true
+  await ticksFor(24)
+  assert.equal(calls, 3, 'first attempt plus hot retries, then nothing for the rest of the day')
+  calls = 0
+  await ticksFor(24)
+  assert.equal(calls, 3, 'the next day gets one fresh attempt and its hot retries')
+  // failing again a day after a success
+  failing = false
+  calls = 0
+  await ticksFor(24)
+  assert.equal(calls, 1)
+  failing = true
+  calls = 0
+  await ticksFor(24)
+  assert.equal(calls, 3)
+})
+
 test('gate: curate needs at least 5 memories', async () => {
   let calls = 0
   const { store, dreamer } = setup(async () => { calls += 1; return '{"actions":[]}' })
@@ -297,4 +365,308 @@ test('path helpers', () => {
   writeFileSync(join(dir, 'docs', 'x.md'), 'x')
   assert.equal(anyPathExists(dir, ['docs/x.md', 'nope.md']), true)
   assert.equal(anyPathExists(dir, ['nope.md']), false)
+})
+
+test('curateBatches caps each batch and keeps similar memories together', () => {
+  const rows = []
+  let id = 0
+  rows.push({ id: ++id, content: 'the gateway rejects tool calls combined with reasoning effort' })
+  for (let n = 0; n < 70; n += 1) {
+    rows.push({ id: ++id, content: `deploy script ${n} restarts the web service after a build` })
+    rows.push({ id: ++id, content: `unit test fixture ${n} uses a throwaway sqlite directory` })
+  }
+  rows.push({ id: ++id, content: 'gateway rejects reasoning effort combined with tool calls' })
+  const batches = curateBatches(rows)
+  assert.equal(batches.flat().length, rows.length, 'every row lands in exactly one batch')
+  assert.equal(new Set(batches.flat().map(row => row.id)).size, rows.length)
+  assert.ok(batches.every(batch => batch.length <= CURATE_BATCH_ROWS))
+  const home = rowId => batches.findIndex(batch => batch.some(row => row.id === rowId))
+  assert.equal(home(1), home(id), 'near-duplicates at opposite ends of the input share a batch')
+  const mixed = batches.filter(batch => batch.some(row => row.content.startsWith('deploy')) && batch.some(row => row.content.startsWith('unit test')))
+  assert.ok(mixed.length <= 1, 'the two interleaved topics are not spread across batches')
+  assert.deepEqual(curateBatches([{ id: 1, content: 'x'.repeat(30) }, { id: 2, content: 'y'.repeat(30) }], { maxChars: 40 }).map(b => b.length), [1, 1])
+})
+
+const seedRules = (store, count) => {
+  for (let n = 0; n < count; n += 1) store.write({ projectId: 'p1', category: 'PROJECT_RULES', content: `rule number ${n} about topic ${n % 7}` })
+}
+
+test('curate sends a large category in batches and skips a batch that fails after one succeeded', async () => {
+  const sizes = []
+  const { store, dreamer } = setup(async (_system, user) => {
+    const { memories } = JSON.parse(user)
+    sizes.push(memories.length)
+    if (sizes.length === 2) throw new Error('gateway 502')
+    return JSON.stringify({ actions: [{ id: memories[0].id, op: 'update', content: `${memories[0].content} (checked)`, reason: 'wording' }] })
+  })
+  seedRules(store, 150)
+  const run = await dreamer.runNow('p1', 'curate')
+  assert.equal(run.status, 'ok')
+  assert.ok(sizes.length >= 3 && sizes.every(size => size <= CURATE_BATCH_ROWS))
+  assert.equal(run.result.batches, sizes.length)
+  assert.equal(run.result.failedBatches, 1)
+  assert.equal(run.result.considered, 150 - sizes[1])
+  assert.equal(run.result.applied, sizes.length - 1)
+  assert.deepEqual(run.result.batchErrors, ['gateway 502'])
+})
+
+test('a first batch that keeps failing on its own content does not hold the rotation', async () => {
+  const calls = []
+  let firstIds
+  const { store, dreamer } = setup(async (_system, user) => {
+    const { category, memories } = JSON.parse(user)
+    calls.push(category)
+    firstIds ??= memories.map(m => m.id)
+    if (memories.some(m => firstIds.includes(m.id))) return 'I cannot help with that.'
+    return '{"actions":[]}'
+  })
+  seedRules(store, 90)
+  store.write({ projectId: 'p1', category: 'ARCHITECTURE', content: 'arch fact' })
+  const run = await dreamer.runNow('p1', 'curate')
+  assert.equal(run.status, 'ok')
+  assert.equal(run.result.failedBatches, 1)
+  assert.match(run.result.batchErrors[0], /manifest parse failed/)
+  await dreamer.runNow('p1', 'curate')
+  assert.equal(calls.at(-1), 'ARCHITECTURE', 'the rotation moves on')
+})
+
+test('a failed curate run moves the rotation on and records its category', async () => {
+  let fail = true
+  const categories = []
+  const { store, dreamer } = setup(async (_system, user) => {
+    categories.push(JSON.parse(user).category)
+    if (fail) throw new Error('gateway 502')
+    return '{"actions":[]}'
+  })
+  seedEveryCategory(store)
+  const failed = await dreamer.runNow('p1', 'curate')
+  assert.equal(failed.status, 'error')
+  assert.equal(failed.result.category, 'PROJECT_RULES')
+  assert.match(failed.result.error, /curate PROJECT_RULES: no batch succeeded \(1 failed\): gateway 502/)
+  fail = false
+  await dreamer.runNow('p1', 'curate')
+  assert.deepEqual(categories, ['PROJECT_RULES', 'ARCHITECTURE'])
+})
+
+test('curate stops after two failed batches in a row', async () => {
+  let calls = 0
+  const { store, dreamer } = setup(async () => {
+    calls += 1
+    throw new Error('stream error')
+  })
+  seedRules(store, 150)
+  const run = await dreamer.runNow('p1', 'curate')
+  assert.equal(run.status, 'error')
+  assert.equal(calls, 2, 'no call per remaining batch on a route that does not answer')
+})
+
+test('a run that succeeds once and then keeps failing stops early but counts as done', async () => {
+  let calls = 0
+  const { store, dreamer } = setup(async () => {
+    calls += 1
+    if (calls > 1) throw new Error('stream error')
+    return '{"actions":[]}'
+  })
+  seedRules(store, 150)
+  const run = await dreamer.runNow('p1', 'curate')
+  assert.equal(run.status, 'ok')
+  assert.equal(calls, 3)
+  assert.equal(run.result.failedBatches, 2)
+  assert.equal(run.result.stoppedAfterFailures, true)
+})
+
+test('each turn of a category starts at a different batch, so failing batches cannot starve the rest', async () => {
+  const firstOfRun = []
+  let lastRun = -1
+  let run = 0
+  let poison
+  const { store, dreamer } = setup(async (_system, user) => {
+    const { category, memories } = JSON.parse(user)
+    if (category !== 'PROJECT_RULES') return '{"actions":[]}'
+    if (lastRun !== run) { firstOfRun.push(memories[0].id); lastRun = run }
+    poison ??= new Set(memories.map(m => m.id))
+    if (memories.some(m => poison.has(m.id))) throw new Error('refused')
+    return '{"actions":[]}'
+  })
+  seedRules(store, 150)
+  for (const category of ['ARCHITECTURE', 'CONSTRAINTS', 'CONFIG_VALUES', 'NAMING']) store.write({ projectId: 'p1', category, content: `${category} fact` })
+  for (run = 0; run < 10; run += 1) await dreamer.runNow('p1', 'curate')
+  assert.equal(firstOfRun.length, 2, 'PROJECT_RULES came round twice in ten runs')
+  assert.notEqual(firstOfRun[0], firstOfRun[1], 'the second turn started at another batch')
+  const runs = store.db.prepare("SELECT json_extract(result_json, '$.category') AS c FROM dream_runs ORDER BY id").all().map(r => r.c)
+  assert.deepEqual(runs.slice(0, 5), ['PROJECT_RULES', 'ARCHITECTURE', 'CONSTRAINTS', 'CONFIG_VALUES', 'NAMING'])
+})
+
+test('a half that fails for a reason other than the cap stops the split', async () => {
+  let calls = 0
+  const { store, dreamer } = setup(async (_system, user) => {
+    calls += 1
+    const { memories } = JSON.parse(user)
+    if (memories.length > 10) throw Object.assign(new Error('cut off'), { code: 'truncated' })
+    throw new Error('stream error')
+  })
+  seedRules(store, 20)
+  const run = await dreamer.runNow('p1', 'curate')
+  assert.equal(run.status, 'error')
+  assert.equal(calls, 2, 'the whole batch, then one half; not the second half')
+})
+
+test('a split batch whose second half fails keeps the first half applied and counted', async () => {
+  let calls = 0
+  const { store, dreamer } = setup(async (_system, user) => {
+    calls += 1
+    const { memories } = JSON.parse(user)
+    if (memories.length > 10) throw Object.assign(new Error('cut off'), { code: 'truncated' })
+    if (calls === 3) throw new Error('stream error')
+    return JSON.stringify({ actions: [{ id: memories[0].id, op: 'update', content: `${memories[0].content} (checked)`, reason: 'wording' }] })
+  })
+  seedRules(store, 20)
+  const run = await dreamer.runNow('p1', 'curate')
+  assert.equal(run.status, 'ok')
+  assert.equal(run.result.considered, 10)
+  assert.equal(run.result.applied, 1)
+  assert.deepEqual(run.result.batchErrors, ['stream error'])
+})
+
+test('a failed attempt whose every reply is cut off costs at most 6 calls', async () => {
+  let calls = 0
+  const { store, dreamer } = setup(async () => {
+    calls += 1
+    throw Object.assign(new Error('cut off'), { code: 'truncated' })
+  })
+  seedRules(store, 150)
+  const run = await dreamer.runNow('p1', 'curate')
+  assert.equal(run.status, 'error')
+  assert.equal(calls, 6, 'two batches, each the whole batch and both halves')
+})
+
+test('an aborted curate run keeps its category for the next run', async () => {
+  const categories = []
+  const controller = new AbortController()
+  const { store, dreamer } = setup(async (_system, user) => {
+    categories.push(JSON.parse(user).category)
+    if (categories.length === 1) {
+      controller.abort()
+      throw new Error('aborted')
+    }
+    return '{"actions":[]}'
+  })
+  seedEveryCategory(store)
+  const aborted = await dreamer.runNow('p1', 'curate', controller.signal)
+  assert.equal(aborted.status, 'error')
+  assert.equal(aborted.result.category, undefined)
+  await dreamer.runNow('p1', 'curate')
+  assert.deepEqual(categories, ['PROJECT_RULES', 'PROJECT_RULES'])
+})
+
+test('a batch cut off at the token cap is split in half once', async () => {
+  const sizes = []
+  const { store, dreamer } = setup(async (_system, user) => {
+    const { memories } = JSON.parse(user)
+    sizes.push(memories.length)
+    if (memories.length > 10) throw Object.assign(new Error('cut off'), { code: 'truncated' })
+    return '{"actions":[]}'
+  })
+  seedRules(store, 20)
+  const run = await dreamer.runNow('p1', 'curate')
+  assert.equal(run.status, 'ok')
+  assert.deepEqual(sizes, [20, 10, 10])
+  assert.equal(run.result.considered, 20)
+  assert.equal(run.result.failedBatches, undefined)
+})
+
+test('curate refuses a survivor from another batch', async () => {
+  let batch = 0
+  let firstBatchIds = []
+  const { store, dreamer } = setup(async (_system, user) => {
+    const { memories } = JSON.parse(user)
+    batch += 1
+    if (batch === 1) {
+      firstBatchIds = memories.map(m => m.id)
+      return '{"actions":[]}'
+    }
+    return JSON.stringify({ actions: [{ id: memories[0].id, op: 'archive', merged_into: firstBatchIds[0], reason: 'dup' }] })
+  })
+  seedRules(store, 90)
+  const run = await dreamer.runNow('p1', 'curate')
+  assert.ok(run.result.batches >= 2)
+  assert.equal(run.result.applied, 0)
+  assert.equal(run.result.refused, run.result.batches - 1)
+  assert.equal(store.list({ projectId: 'p1', category: 'PROJECT_RULES' }).length, 90)
+})
+
+test('curate skips rows changed while earlier batches ran', async () => {
+  let batch = 0
+  const seen = []
+  const { store, dreamer } = setup(async (_system, user) => {
+    const { memories } = JSON.parse(user)
+    batch += 1
+    seen.push(memories.map(m => m.id))
+    if (batch === 1) {
+      // a session edits one row of a later batch while this call runs
+      const later = store.list({ projectId: 'p1', category: 'PROJECT_RULES' }).find(row => !memories.some(m => m.id === row.id))
+      store.update(later.id, { content: `${later.content} edited in a session` })
+      seen.edited = later.id
+    }
+    return '{"actions":[]}'
+  })
+  seedRules(store, 90)
+  await dreamer.runNow('p1', 'curate')
+  assert.ok(!seen.slice(1).flat().includes(seen.edited), 'the edited row is not sent with its old text')
+})
+
+test('a slow run keeps its lease and an overlapping tick or manual run does not start a second one', async (t) => {
+  let now = Date.UTC(2026, 0, 1)
+  t.mock.method(Date, 'now', () => now)
+  t.mock.timers.enable({ apis: ['setInterval'] })
+  let release
+  let calls = 0
+  const { store, dreamer } = setup(async () => {
+    calls += 1
+    if (calls === 1) await new Promise(resolve => { release = resolve })
+    return '{"actions":[]}'
+  })
+  seedEveryCategory(store)
+  const first = dreamer.tick()
+  await new Promise(resolve => setImmediate(resolve))
+  assert.equal(calls, 1)
+  // the model call outlasts the lease and the tick interval
+  for (let step = 0; step < 20; step += 1) {
+    now += 60_000
+    t.mock.timers.tick(60_000)
+  }
+  assert.deepEqual(await dreamer.tick(), [], 'an overlapping tick returns at once')
+  await assert.rejects(dreamer.runNow('p1', 'curate'), /in flight/)
+  assert.equal(calls, 1)
+  release()
+  await first
+})
+
+test('a tick that starts while the previous one runs does nothing, even on another project', async () => {
+  let release
+  const projects = []
+  const { store, dreamer } = setup(async (_system, user) => {
+    projects.push(user)
+    if (projects.length === 1) await new Promise(resolve => { release = resolve })
+    return '{"actions":[]}'
+  })
+  seedEveryCategory(store)
+  store.registerProject('p2', mkdtempSync(join(tmpdir(), 'hippo-dream-p2-')), 'dir')
+  for (const n of [1, 2, 3, 4, 5]) store.write({ projectId: 'p2', category: 'PROJECT_RULES', content: `p2 rule ${n}` })
+  const first = dreamer.tick()
+  await new Promise(resolve => setImmediate(resolve))
+  assert.deepEqual(await dreamer.tick(), [])
+  assert.equal(projects.length, 1, 'the second tick did not start p2 while p1 runs')
+  release()
+  await first
+})
+
+test('dreamerReplyText names a truncated reply instead of reporting no text', () => {
+  const text = [{ type: 'text', text: '{"actions":[]}' }]
+  const thinking = [{ type: 'reasoning', text: 'long thought' }]
+  assert.equal(dreamerReplyText({ kind: 'stop' }, text), '{"actions":[]}')
+  assert.throws(() => dreamerReplyText({ kind: 'max-tokens' }, thinking), error => error.code === 'truncated' && /before any text/.test(error.message))
+  assert.throws(() => dreamerReplyText({ kind: 'max-tokens' }, text), /truncated at the token cap$/)
+  assert.throws(() => dreamerReplyText({ kind: 'error', failure: { message: 'upstream 502' } }, []), /error: upstream 502/)
+  assert.throws(() => dreamerReplyText({ kind: 'stop' }, thinking), /produced no text/)
 })
