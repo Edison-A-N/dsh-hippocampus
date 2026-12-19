@@ -134,7 +134,7 @@ The Web panels are not isolated between projects: DSH is single-user, and a logg
 
 ## Requirements
 
-- **DSH host** ([DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harness)) 0.2.2-rc.3 or later in the 0.2 line (`engines.dsh`): services like `ctx.llm` / `ctx.tools` come from the host; the plugin cannot run standalone
+- **DSH host** ([DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harness)) 0.2.2-rc.3 or later, up to the 0.3 line (`engines.dsh`): services like `ctx.llm` / `ctx.tools` come from the host; the plugin cannot run standalone
 - Node.js >= 22.19 (`node:sqlite` needs a recent runtime)
 
 ## Manual composition

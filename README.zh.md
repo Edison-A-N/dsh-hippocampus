@@ -134,7 +134,7 @@ Web 面板不按项目隔离：DSH 是单用户的，登录后的浏览器能查
 
 ## 环境要求
 
-- **DSH 宿主**（[DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harness)）0.2.2-rc.3 及以上的 0.2 版本（`engines.dsh`）：`ctx.llm` / `ctx.tools` 等服务由宿主提供，插件无法独立运行
+- **DSH 宿主**（[DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harness)）0.2.2-rc.3 及以上，直到 0.3 系列（`engines.dsh`）：`ctx.llm` / `ctx.tools` 等服务由宿主提供，插件无法独立运行
 - Node.js >= 22.19（`node:sqlite` 需要较新版本）
 
 ## 手动组合

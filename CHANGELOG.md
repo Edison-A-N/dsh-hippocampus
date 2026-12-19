@@ -1,7 +1,13 @@
 # Changelog
 
-## Unreleased
+## 0.3.0
 
+- Loads on DSH 0.3: `engines.dsh` is now `>=0.2.2-rc.3 <0.4.0-0`. The
+  context panel reads live token projections through `getProjections`
+  where the host has it (0.3 keeps `snapshot` only as a deprecated
+  forwarder) and through `snapshot` on 0.2. The host-contract tests build
+  their Session from the Session Store and array-backed data, since
+  `Session.create` is gone from the host packages.
 - `ctx_reduce`: the agent can mark tool outputs it no longer needs, by tool
   name and an argument fragment or by seq. Marks only queue; the outputs
   become placeholders on the next pass that rewrites the prefix anyway, so a

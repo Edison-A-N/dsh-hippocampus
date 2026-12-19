@@ -13,7 +13,7 @@ const makeStore = () => new MemoryStore(join(mkdtempSync(join(tmpdir(), 'hippo-w
 const OWNER = { principal: { kind: 'owner' } }
 
 /** `peer: null` models a 0.2.2 webServer, which passes no Peer. */
-const harness = ({ store, dreamer, sessionQuery, connection, peer = OWNER } = {}) => {
+const harness = ({ store, dreamer, sessionQuery, projections, sessions, connection, peer = OWNER } = {}) => {
   const routes = new Map()
   const auths = new Map()
   const ctx = {
@@ -36,6 +36,8 @@ const harness = ({ store, dreamer, sessionQuery, connection, peer = OWNER } = {}
     resolver: { resolve: () => ({ id: 'p1', root: '/r', kind: 'git' }) },
     dreamer,
     getSessionQuery: sessionQuery === undefined ? undefined : () => sessionQuery,
+    getProjections: projections === undefined ? undefined : () => projections,
+    getSessions: sessions === undefined ? undefined : () => sessions,
   })
   /** Issue a request against the named route. */
   const call = async (method, path, { query = '', body, contentType = 'application/json' } = {}) => {
@@ -197,6 +199,32 @@ test('GET context: compaction timeline comes from the session log and agrees wit
   assert.equal(rewrites, 1)
   assert.equal(payload.cache.rows.filter(row => row.bust).length, 1)
 })
+
+for (const [host, api] of [
+  ['DSH 0.3 getProjections', 'getProjections'],
+  ['DSH 0.2 snapshot', 'snapshot'],
+]) {
+  test(`GET context: live token projections are read through ${host}`, async () => {
+    const store = makeStore()
+    const live = { id: 's1' }
+    const calls = []
+    const projections = {
+      [api]: (session, keys) => {
+        calls.push({ session, keys })
+        return { asOfSeq: 3, values: { tokenUsage: { outputTokens: 7 }, contextPressure: { ratio: 0.5 }, contextBreakdown: null } }
+      },
+    }
+    const sessions = new Map([['s1', live]])
+    const { call } = harness({ store, projections, sessions })
+    const { status, payload } = await call('GET', '/plugins/hippocampus/api/context', { query: '?session=s1&project=p1' })
+    assert.equal(status, 200)
+    assert.equal(calls.length, 1)
+    assert.equal(calls[0].session, live)
+    assert.deepEqual(calls[0].keys, ['tokenUsage', 'contextPressure', 'contextBreakdown'])
+    assert.deepEqual(payload.tokens.usage, { outputTokens: 7 })
+    assert.deepEqual(payload.tokens.pressure, { ratio: 0.5 })
+  })
+}
 
 test('GET context: a prune batch is one timeline row; a batch riding a commit is part of it', async () => {
   const store = makeStore()

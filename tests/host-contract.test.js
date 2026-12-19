@@ -35,7 +35,18 @@ async function loadHost() {
         + '\nexport { contextPressureProjectionDefinition as __pressure, contextBreakdownProjectionDefinition as __breakdown, estimateMessage as __estimateMessage };\n'
       const meter = await import(`data:text/javascript;base64,${Buffer.from(source).toString('base64')}`)
       const sessionModule = await import(require.resolve('@deepseek-ai/dsh-session'))
-      return { compaction, pressure: meter.__pressure, breakdown: meter.__breakdown, estimateMessage: meter.__estimateMessage, Session: sessionModule.Session, deriveEventMessage: sessionModule.deriveEventMessage }
+      const { Session } = await import(require.resolve('@deepseek-ai/dsh-session-store'))
+      const { ArraySessionData } = await import(require.resolve('@deepseek-ai/dsh-session-data'))
+      // A detached in-memory Session, outside cordis: the class lives in the
+      // Session Store and is built from array-backed data. Nothing here opens
+      // or creates data through the sessionData service, so the second
+      // constructor argument (DSH 0.3) is a placeholder.
+      const { buildSessionHeader, checkSessionLog } = sessionModule
+      const createSession = id => Session.fromData(
+        new ArraySessionData(checkSessionLog(id, buildSessionHeader(id), [], undefined, 'create'), {}),
+        { mode: 'create' },
+      )
+      return { compaction, pressure: meter.__pressure, breakdown: meter.__breakdown, estimateMessage: meter.__estimateMessage, createSession, deriveEventMessage: sessionModule.deriveEventMessage }
     } catch {
       // try the next base
     }
@@ -242,8 +253,7 @@ test('provider scale holds across a replace on the real TokenMeter', { skip }, a
   const meter = Object.create(TokenMeter.prototype)
   meter.states = new WeakMap()
   meter.ctx = { get: () => undefined }
-  const { Session } = host
-  const session = Session.create('scale-host')
+  const session = host.createSession('scale-host')
   session.append('system/message', { message: { role: 'system', content: [{ type: 'text', text: 'sys' }] } }, { surfaceOp: 'append' })
   session.append('turn/start', { turn: 1 })
   for (let i = 0; i < 6; i += 1) {
@@ -275,8 +285,8 @@ test('provider scale holds across a replace on the real TokenMeter', { skip }, a
 
 test('tool-output reclaim: a real dsh-session Session accepts the events and the meter subtracts exactly', { skip }, async () => {
   const { applyReclaim, selectReclaim, isReclaimed } = await import('../lib/reclaim.js')
-  const { Session, deriveEventMessage, estimateMessage, pressure } = host
-  const session = Session.create('reclaim-host')
+  const { createSession, deriveEventMessage, estimateMessage, pressure } = host
+  const session = createSession('reclaim-host')
   session.append('system/message', { message: { role: 'system', content: [{ type: 'text', text: 'sys' }] } }, { surfaceOp: 'append' })
   for (let i = 0; i < 8; i += 1) {
     session.append('user/message', { id: `u${i}`, role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: `step ${i}` }] }, { surfaceOp: 'append' })
@@ -307,8 +317,8 @@ test('tool-output reclaim: a real dsh-session Session accepts the events and the
 
 test('agent and pressure lanes: a real dsh-session Session accepts their placeholders and the meter stays exact', { skip }, async () => {
   const { applyReclaim, selectPressure, selectRequested, resolveReduceTargets, isReclaimed, originSeq } = await import('../lib/reclaim.js')
-  const { Session, deriveEventMessage, estimateMessage, pressure } = host
-  const session = Session.create('reduce-host')
+  const { createSession, deriveEventMessage, estimateMessage, pressure } = host
+  const session = createSession('reduce-host')
   session.append('system/message', { message: { role: 'system', content: [{ type: 'text', text: 'sys' }] } }, { surfaceOp: 'append' })
   session.append('user/message', { id: 'u0', role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: 'go' }] }, { surfaceOp: 'append' })
   for (let i = 0; i < 8; i += 1) {
