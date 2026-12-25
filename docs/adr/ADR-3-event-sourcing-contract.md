@@ -30,7 +30,7 @@ Everything the plugin writes is an appended (or replace-shadowed) event. Backgro
 
 ## Consequences
 
-- **Good**: zero changes to the DSH core; the plugin rides only documented seams (`CompactionEngine`, `ctx.llm.stream`, `ctx.tokenMeter`, `agent/pre-step`, `agent/request-error`).
+- **Good**: zero changes to the DSH core; the plugin rides only documented seams (`CompactionEngine`, `ctx.llm.stream`, `ctx.tokenMeter`, `agent/pre-step`, `agent/request-error` on DSH 0.2.2–0.3.x, `agent/request-finish` on DSH 0.4).
 - **Good**: replayability and crash recovery hold by construction.
 - **Cost**: no ephemeral, per-request content (no per-turn decay re-rendering). Compartment-tier history with a decay curve would require folding into the replace event — deferred (see ADR-8).
 - **Cost**: no mid-conversation stable-cache reordering; recall can only be appended at the tail. Accepted.

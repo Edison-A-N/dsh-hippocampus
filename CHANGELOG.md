@@ -1,5 +1,30 @@
 # Changelog
 
+## 0.4.0
+
+- Loads on DSH 0.4 while keeping DSH 0.2.2-rc.3 through 0.3.x working:
+  `engines.dsh` is now `>=0.2.2-rc.3 <0.5.0-0`. DSH 0.4 removed
+  `agent/request-error` and reports every finished attempt through
+  `agent/request-finish`; context-overflow recovery listens to
+  `agent/request-finish` there and keeps its `agent/request-error` listener
+  for 0.2.2-0.3.x. For context overflow it retries only a
+  `CONTEXT_WINDOW_EXCEEDED` failure (an `error` or `aborted` finish kind
+  carrying that code), never a plain abort or any other finish. An overflow
+  retry requires durable surface progress within the one-per-agent budget
+  and is dropped when the turn is cancelled while compaction runs.
+- DSH 0.4 recovery parity for replies cut at a lowered output cap: when the
+  LLM runtime lowers a request's output cap to fit the context window and
+  the reply stops at that cap, `agent/request-finish` reports a `max-tokens`
+  finish carrying `maxTokens`. Hippocampus now resends such a reply once
+  when the engine has a range to fold (or pending compartments to commit),
+  running the overflow compaction in the retry's `beforeResend` so the
+  discarded attempt stays ahead of the compaction in the log. Like the
+  stock backend, the resend happens whether or not that compaction
+  succeeds; nothing is retried when the cap was the one the request asked
+  for, when nothing is compactable, or once the budget is spent. Lowered-cap
+  recovery and context-overflow recovery share the same one-per-agent
+  budget, and the other `agent/request-finish` outcomes pass to `next()`.
+
 ## 0.3.0
 
 - Loads on DSH 0.3: `engines.dsh` is now `>=0.2.2-rc.3 <0.4.0-0`. The

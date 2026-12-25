@@ -68,7 +68,7 @@ LLM 调用走 `ctx.llm.stream`（provider/model 经环境变量配置），结�
 - **衰减渲染。** checkpoint 在历史预算内（可用上下文的 15%，`HIPPOCAMPUS_HISTORY_BUDGET`）渲染全部分段，每段用哪一档由 magic-context 的衰减曲线决定（半衰期 ∝ 2^((重要度−50)/25) / 预算压力）：近的、重要的保留全文，旧的例行工作缩成一行或归档。标题带原始事件 seq 区间，`ctx_expand` 能取回原文。
 - **保护尾**（magic-context 公式）：30% × 可用上下文 × (1 − 压力)，夹在 [min(12K, 可用的 8%), min(96K, 可用的 40%)]；工具弧不切开。
 - **统一按 provider token 计。** 压力和上面所有尺寸都按 provider 的真实 token 算，基数是输入容量（窗口减去请求的 maxTokens，最多扣窗口的 25%）。节点价格来自 token meter 的 字符/4 估算，再乘以本会话在最近一次 provider usage 时实测的比例（usage ÷ 那次请求的估算价）；中文、JSON 多的输出这个比例可达 1.7–2.4 倍。subagent 的任务 prompt（第一条真实用户消息，连同它前面的工作目录等通知）不会被压缩；fork 出来的 subagent 不在此列。
-- **阻塞路径**：provider 溢出、压力 ≥ 95% 且没有待换上的分段、手动 `/compact`，都当场分块总结并立即换上。historian 产不出分段时回退到单份总结（ADR-7），保证一定能恢复。
+- **阻塞路径**：provider 溢出、被运行时为放进上下文窗口而压低的输出上限截断的回复（DSH 0.4；在唯一一次重发前先折叠）、压力 ≥ 95% 且没有待换上的分段、手动 `/compact`，都当场分块总结并立即换上。historian 产不出分段时回退到单份总结（ADR-7），保证一定能恢复。
 - historian 失败会退避（30 秒起翻倍，最长 15 分钟），不会每步重试。`HIPPOCAMPUS_COMPACTION=checkpoint` 切回单份总结引擎。
 - **工具输出回收**（[ADR-10](docs/adr/ADR-10-tool-output-reclaim.md)）。未总结区间里过期的工具结果换成占位文本（输出的首尾几行 + 指向原始 seq 的 `ctx_expand` 提示），不调用模型。结果后面已有 3 条真实用户消息，或之后的新内容达到可用上下文的 25%，就算过期；较早的 `read`/`grep`/`glob`/`web_fetch` 等结果，如果后面出现了完全相同的调用，算重复。最新的保护窗口（可用上下文的 5%，夹在 [min(16K, 8%), 64K]）、不足 250 token 的结果、非文本结果、`skill` 结果和最新一次 `todo_write` 不动；工具调用参数从不改。回收默认 provider 有缓存，绝不单独击穿热缓存：它搭分段换上或阻塞折叠的车，只在缓存已经失效时（本步换了模型，或超过 `HIPPOCAMPUS_RECLAIM_IDLE` 没有模型响应，默认等于缓存 TTL）或压力到强制档（≥ 85%）且这批能腾出至少 2% 可用上下文时才单独执行。每次替换先写一条 `compaction/prune` 影子价格，再写一条引用原事件的 `tool/result` replace，token 计量会扣掉它，日志保留全文。
 - **`ctx_reduce`**（[ADR-11](docs/adr/ADR-11-agent-drops-pressure-tiers-historian-facts.md)）。agent 标记不再需要的工具输出，按工具名加调用参数里的一段文字（`{"tool":"bash","match":"npm test"}`）或按事件 seq 指定。标记只是排队：下一次本来就要回收的时候（分段换上、阻塞折叠、换模型、空闲、强制档那一批），队列里的输出换成同样的占位文本，队列自己绝不击穿热缓存。在保护窗口里的输出等到被更新的内容推出去再换；`skill`、`todo_write` 的结果和不足 250 token 的结果会报为跳过。只随分段引擎注册。
@@ -134,7 +134,7 @@ Web 面板不按项目隔离：DSH 是单用户的，登录后的浏览器能查
 
 ## 环境要求
 
-- **DSH 宿主**（[DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harness)）0.2.2-rc.3 及以上，直到 0.3 系列（`engines.dsh`）：`ctx.llm` / `ctx.tools` 等服务由宿主提供，插件无法独立运行
+- **DSH 宿主**（[DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harness)）0.2.2-rc.3 及以上，直到 0.4 系列（`engines.dsh`）：`ctx.llm` / `ctx.tools` 等服务由宿主提供，插件无法独立运行
 - Node.js >= 22.19（`node:sqlite` 需要较新版本）
 
 ## 手动组合
